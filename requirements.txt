@@ -1,0 +1,4 @@
+pymc>=5.20
+arviz>=0.20
+pandas
+numpy

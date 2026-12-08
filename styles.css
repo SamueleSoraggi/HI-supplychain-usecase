@@ -1,0 +1,18 @@
+.hero-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 1rem; margin: 1.5rem 0 2rem; }
+.hero-stats .stat { border-left: 4px solid #1f4e79; background: #f4f7fb; padding: .8rem 1rem; font-size: .92rem; line-height: 1.35; }
+.hero-stats .big { display: block; font-size: 2rem; font-weight: 700; color: #1f4e79; line-height: 1.1; margin-bottom: .3rem; }
+.assumptions { position: sticky; top: 0; z-index: 20; background: #fffdf5; border: 1px solid #e8dfc0; border-radius: 6px; padding: .5rem 1rem; margin: 1rem 0 2rem; box-shadow: 0 2px 6px rgba(0,0,0,.06); }
+.assumptions .cell { display: flex; flex-wrap: wrap; gap: .2rem 2rem; align-items: center; }
+.assumptions .cell-output-display { margin: 0 !important; }
+.assumptions .be { font-size: 1rem; }
+.pitch { border-top: 3px solid #1f4e79; padding-top: .8rem; }
+.pitch p { margin-bottom: .8rem; }
+.cell-output-display p strong { color: #1f4e79; }
+.assumptions form, .assumptions .observablehq form { --label-width: 175px; }
+.assumptions .bar-title { display: block; font-size: .85rem; color: #6b5a1e; margin-bottom: .2rem; }
+.assumptions p { margin: 0; }
+@media (max-width: 760px) { .assumptions { position: static; } }
+.qa { background: #f4f7fb; border-left: 4px solid #1f4e79; padding: .6rem 1rem; margin: .5rem 0 1.5rem; }
+.qa p { margin: 0 0 .5rem; }
+.qa p:last-child, .qa ul:last-child { margin-bottom: 0; }
+.limits td, .limits th { font-size: .92rem; }

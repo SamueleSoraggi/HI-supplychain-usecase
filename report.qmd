@@ -1,0 +1,453 @@
+---
+title: "Will it arrive in time?"
+subtitle: "A supplier ships medicines from factories in three continents to clinics in 40 countries, by air, sea or truck, direct or through regional warehouses. Almost 7,000 real shipments tell it **when to order, how to ship, which route keeps its promises, and how much stock to hold** when the next disruption hits."
+description: "Interactive Bayesian supply-chain analysis of 6,804 real international shipments: lead times, freight costs and late deliveries by mode and route, with live what-if questions on ordering, air vs sea, routing and safety stock under disruption."
+format:
+  html:
+    toc: true
+    toc-title: "On this page"
+    css: styles.css
+    page-layout: article
+execute:
+  echo: false
+---
+
+```{ojs}
+//| output: false
+W = FileAttachment("results/web.json").json()
+q = (a, p) => d3.quantile(a, p)
+ci = a => ({lo: q(a, 0.05), mid: q(a, 0.5), hi: q(a, 0.95)})
+share = (a, f) => a.filter(f).length / a.length
+pct0 = d3.format(".0%")
+pct1 = d3.format(".1%")
+int = d3.format(",.0f")
+usd = x => "USD " + (Math.abs(x) >= 1e6 ? d3.format(",.2f")(x / 1e6) + " million" : d3.format(",.0f")(x))
+days = x => `${int(x)} days`
+navy = "#1f4e79"
+red = "#c0392b"
+green = "#2e7d4f"
+amber = "#c98a00"
+grey = "#9aa5b1"
+MODES = W.modes
+modeColor = ({Air: navy, Ocean: green})
+// standard normal CDF (Abramowitz & Stegun 7.1.26), for "how late" given late
+Phi = z => { const t = 1 / (1 + 0.3275911 * Math.abs(z) / Math.SQRT2), e = 1 - t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429)))) * Math.exp(-z * z / 2); return z >= 0 ? (1 + e) / 2 : (1 - e) / 2 }
+mName = m => m === "Ocean" ? "sea" : m.toLowerCase()
+laneName = l => `${l.route === "Direct Drop" ? "Direct from factory" : "From regional warehouse"}, ${l.mode.toLowerCase()}`
+```
+
+::: {.hero-stats}
+::: {.stat}
+[−70%]{.big}
+freight bill for a 5-tonne shipment to Haiti by sea instead of air: USD 8,200 against 27,800. The typical delivery is seven weeks later.
+:::
+::: {.stat}
+[212 days]{.big}
+ahead to order by air to be on time 9 times in 10. The typical air shipment takes 103 days from order to door.
+:::
+::: {.stat}
+[676 of 752]{.big}
+air and sea shipments of 2014–15, never seen by the model, arrived inside its 90% range
+:::
+:::
+
+::: {.assumptions}
+[**Your shipment.** Pick where it goes and how much it weighs. Every answer below follows them.]{.bar-title}
+
+```{ojs}
+viewof country = Inputs.select(W.countries, {value: "Haiti", label: "Destination"})
+viewof weight = Inputs.range([100, 20000], {value: 5000, step: 50, label: "Shipment weight (kg)"})
+```
+:::
+
+## The questions every logistics planner asks
+
+A supplier of medicines and test kits buys from factories in India, Europe, the United States and Asia, and delivers to clinics and national warehouses in Africa, the Caribbean and Asia. Some orders go **straight from the factory**; others are served **from regional distribution centres** that hold stock closer to the clinics. Each shipment travels by **air, sea, truck or chartered plane**.
+
+The plan is the easy part. The hard part is that every link takes a different and uncertain time, and the people running the chain have to decide anyway:
+
+- *When must we order, so the goods arrive before they are needed?*
+- *Is sea freight worth the saving, or will it arrive too late?*
+- *Which route actually keeps its promised delivery date?*
+- *How much safety stock do we need, and what if a canal closes or a port jams?*
+
+A spreadsheet with average lead times answers none of these well. Averages hide the late shipments, and the late shipments are the ones that empty the shelves. This page answers all four with **honest uncertainty**, from **real shipment records**. Everything below is live: **move the sliders and the answers recompute in your browser** from the fitted model.
+
+## The data
+
+```{ojs}
+md`The U.S. Agency for International Development (USAID) published the delivery history of its Supply Chain Management System (SCMS): ${int(W.data.lines)} order lines, grouped here into **${int(W.data.shipments)} shipments** with a known transport mode, of HIV medicines and test kits to **${W.data.countries} countries**, delivered between ${W.data.first.slice(0, 4)} and ${W.data.last.slice(0, 4)}. For each shipment it records the route, the transport mode, when the order went to the supplier, the **promised** delivery date, the **actual** delivery date, the weight and the freight bill.`
+```
+
+```{ojs}
+histRows = W.hist.year.map((y, i) => ({y, route: W.hist.route[i] === "Direct Drop" ? "Direct from factory" : "From regional warehouse", mode: W.hist.mode[i], n: W.hist.n[i]}))
+Plot.plot({
+  height: 250, marginLeft: 45, grid: true,
+  x: {label: null, tickFormat: d3.format("d")},
+  y: {label: "↑ Shipments delivered"},
+  fx: {label: null},
+  color: {legend: true, domain: ["Air", "Ocean", "Truck", "Air Charter"], range: [navy, green, amber, red]},
+  marks: [Plot.barY(histRows, {x: "y", y: "n", fill: "mode", fx: "route", tip: true}), Plot.ruleY([0])]
+})
+```
+
+The network is a real multi-stage supply chain:
+
+```{mermaid}
+%%| fig-width: 7
+flowchart LR
+  F["<b>Factories</b><br/>India, Europe,<br/>USA, Asia"] -- "air · ocean · truck" --> C["<b>Country warehouse</b><br/>or clinic"]
+  F -- "replenishment" --> R["<b>Regional<br/>distribution centres</b>"]
+  R -- "truck · air · charter" --> C
+```
+
+Three things stand out to anyone who has run a supply chain, before any model is fitted: **sea freight is slow, and cheap only for heavy loads**, **lead times grew** over the years as volumes rose, and **the route through the regional warehouses delivers fast but misses its promised date more often**.
+
+## How the model thinks
+
+```{mermaid}
+%%| fig-width: 7
+flowchart LR
+  H["<b>Logistics experts</b><br/>air ~3 months, sea ~5<br/>sea ~5x cheaper per kg<br/>~1 shipment in 10 late"] --> M
+  D["<b>Shipment records</b><br/>6,804 shipments<br/>40+ countries, 4 modes,<br/>2 routes, 10 years"] --> M
+  M(("<b>Bayesian<br/>model</b>")) --> P["<b>Every lane, with its range</b><br/>lead time, freight cost,<br/>chance of being late"]
+  P --> Q["<b>What-if questions</b><br/>order date, air or sea,<br/>route, safety stock"]
+```
+
+The model is three linked pieces, each describing one thing a logistics planner worries about:
+
+1. **Lead time**: the days from sending the order to the factory until the goods are delivered, for shipments direct from the factory. It depends on the transport mode and on the destination: customs, roads and handling differ by country.
+2. **Promises**: the chance that a shipment arrives after its promised date, and how many days late it is when it does, for both routes and every mode.
+3. **Freight cost** per kg, by route and mode. Heavier shipments are cheaper per kg, and the model learns how much.
+
+Three ideas make it work where averages fail:
+
+- **Partial pooling.** Rwanda has hundreds of air shipments but only a handful by sea. The model learns each country's own pattern where there is data, and borrows from similar lanes where there is little. A thin lane gets a **wide** range, never a falsely precise one.
+- **A trend over time.** Lead times drifted over the years. The model follows that drift and carries its uncertainty into the next order.
+- **Heavy tails.** Most shipments behave; a few go very wrong (a lost container, a customs hold). The model expects such outliers, so one disaster does not distort the typical case, and the typical case does not hide the risk of a disaster.
+
+### Expert meets data
+
+How often does a sea shipment arrive more than **two weeks after its promised date**? A logistics expert has a view. The data has `{ojs} W.demo.late14.length` sea shipments sent direct from the factory. Set the expert's view, then let the model see the shipments one by one, in the order they were delivered.
+
+```{ojs}
+viewof prP = Inputs.range([1, 50], {value: 10, step: 1, label: "Expert: share >2 weeks late (%)"})
+viewof prN = Inputs.range([2, 200], {value: 20, step: 1, label: "Expert's confidence (shipments' worth)"})
+viewof nSeen = Inputs.range([0, W.demo.late14.length], {value: 20, step: 1, label: "Shipments seen by the model"})
+```
+
+```{ojs}
+//| output: false
+seenD = W.demo.late14.slice(0, nSeen)
+kLate = d3.sum(seenD)
+a0 = prP / 100 * prN
+b0 = (1 - prP / 100) * prN
+// Beta density on a grid, scaled to its maximum (shape is what matters)
+betaRows = (a, b, name) => { const xs = d3.range(0.001, 0.6, 0.002), ld = xs.map(x => (a - 1) * Math.log(x) + (b - 1) * Math.log(1 - x)), m = d3.max(ld); return xs.map((x, i) => ({x, y: Math.exp(ld[i] - m), name})) }
+demoRows = [...betaRows(a0, b0, "Expert's view alone"), ...betaRows(a0 + kLate, b0 + nSeen - kLate, "Model answer after the data")]
+postMean = (a0 + kLate) / (prN + nSeen)
+```
+
+```{ojs}
+Plot.plot({
+  height: 220, marginLeft: 10,
+  x: {label: "Share of sea shipments more than 2 weeks late →", tickFormat: ".0%", domain: [0, 0.6]},
+  y: {axis: null},
+  color: {legend: true, domain: ["Expert's view alone", "Model answer after the data"], range: [grey, navy]},
+  marks: [
+    Plot.areaY(demoRows.filter(d => d.name.startsWith("Model")), {x: "x", y: "y", fill: navy, fillOpacity: 0.15}),
+    Plot.line(demoRows, {x: "x", y: "y", stroke: "name", z: "name", strokeWidth: 2}),
+    Plot.ruleY([0])
+  ]
+})
+```
+
+```{ojs}
+betaQ = (a, b, p) => { const xs = d3.range(0.0005, 0.9995, 0.0005); let c = 0; const ld = xs.map(x => Math.exp((a - 1) * Math.log(x) + (b - 1) * Math.log(1 - x))), s = d3.sum(ld); for (let i = 0; i < xs.length; i++) { c += ld[i] / s; if (c >= p) return xs[i] } return 1 }
+html`<div class="qa">${md`After **${nSeen} shipments** (${kLate} of them more than two weeks late${nSeen ? `, delivered ${W.demo.date[0].slice(0, 4)}–${W.demo.date[nSeen - 1].slice(0, 4)}` : ""}), the model puts the share at **${pct0(postMean)}** (90% range ${pct0(betaQ(a0 + kLate, b0 + nSeen - kLate, 0.05))} to ${pct0(betaQ(a0 + kLate, b0 + nSeen - kLate, 0.95))}). ${nSeen < 30 ? "With few shipments, the expert's view still carries much of the weight, as it should: a handful of shipments cannot overrule years of experience." : Math.abs(postMean - prP / 100) > 0.05 && prN < 100 ? "The data has moved the answer well away from the expert's starting point: experience set the start, the shipments set the answer." : prN >= 100 ? "A very confident expert needs a lot of evidence to move. The model shows exactly how much it is leaning on that confidence." : "Expert and data agree, and the range narrows as the evidence builds up."}`}</div>`
+```
+
+This demo is one small piece of the full model, computed in your browser. The full model does the same for every route, mode and country at once, and lets lanes learn from each other.
+
+::: {.callout-note collapse="true"}
+## For the analysts and statisticians: the full model
+
+For shipment $i$ to country $c$, by mode $m$ on route $r$ (lane $\ell = (r, m)$), delivered in year $t$:
+
+$$
+\begin{aligned}
+\log L_i &\sim \text{Student-}t_\nu\big(\alpha_m + u_c + v_{cm} + \tau_t,\ \sigma_m\big) && \text{lead time, direct from factory} \\
+\Pr(\text{late}_i) &= \text{logit}^{-1}\big(a_\ell + w_c + \rho_{r,t}\big), \quad \log(\text{days late}_i) \mid \text{late} \sim \mathcal N(\mu_\ell, s_\ell) && \text{promises, both routes} \\
+\log \frac{\text{freight}_i}{\text{kg}_i} &\sim \text{Student-}t_{\nu'}\big(\kappa_\ell + \beta_m \log\tfrac{\text{kg}_i}{1000} + u'_c + v'_{cm} + \tau'_t,\ \sigma'_\ell\big) && \text{freight cost}
+\end{aligned}
+$$
+
+Country effects $u, v, w$ are partially pooled (normal with estimated spread), year effects $\tau, \rho$ are random walks. Expert priors: order-to-door lead time air 90, sea 150, truck 45 days (each "within a factor 2–3"); freight for one tonne air 8, sea 1.5, truck 2.5 USD/kg; cost per kg falling 0.3% per 1% more weight (± 0.2); about 10% of shipments late, typically by two weeks. Forecasts for the next order carry the year trend one step forward, with its uncertainty.
+
+Fitted in PyMC with NUTS (4 chains × 1,000 draws each; R̂ ≤ 1.01 and no divergences in all three models; see `results/summary.json`).
+:::
+
+## What the model learned
+
+Before seeing any data, the experts had a view of each mode. Here is what the shipments say, for a typical destination:
+
+```{ojs}
+html`<table class="table limits">
+<thead><tr><th>Mode</th><th>Expert: order to door</th><th>Model, from data (90% range)</th><th>Expert: freight, 1 tonne</th><th>Model, from data (90% range)</th></tr></thead>
+<tbody>${["Air", "Ocean", "Truck", "Air Charter"].map(m => { const L = W.learned.lead[m], C = W.learned.cost[m]
+  return html`<tr><td>${m}</td><td>${L.prior[0]} days</td><td><b>${L.post[1]} days</b> (${L.post[0]}–${L.post[2]})</td><td>${C.prior[0]} USD/kg</td><td><b>${d3.format(".1f")(C.post[1])} USD/kg</b> (${d3.format(".1f")(C.post[0])}–${d3.format(".1f")(C.post[2])})</td></tr>` })}</tbody></table>`
+```
+
+The experts had the order of things right, and the details wrong:
+
+- **Faster than expected, in a typical year.** Air took about 75 days from order to door, sea about 120, both a few weeks less than the experts guessed. But the trend matters: lead times **rose** over the decade, and the forecasts for the next order on this page carry that rise forward.
+- **Sea is not cheap for small loads.** The experts priced sea at 1.5 USD/kg. For a 1-tonne shipment it costs about 7 USD/kg, almost as much as air, because sea freight has high fixed costs. Cost per kg by sea falls about 0.6% for each 1% more weight, nearly twice as fast as by air. At 10 tonnes sea costs about 1.8 USD/kg against 4.1 by air. The break-even point is a question of weight, and the model gives it.
+- **Late is rarer than feared, but long when it happens.** About 5% of direct air and sea shipments arrived after the promised date in a typical year, against the experts' 10%. But a late sea shipment was typically **a month** late, not two weeks. From the regional warehouses, by air or truck, about 10% were late.
+
+```{ojs}
+html`<table class="table limits">
+<thead><tr><th>Lane (typical destination and year)</th><th>Share delivered after the promised date (90% range)</th><th>When late, typically by</th></tr></thead>
+<tbody>${W.lanes.map(l => { const v = W.learned.late[l.key]; return html`<tr><td>${laneName(l)}</td><td><b>${pct0(v.post[1])}</b> (${pct0(v.post[0])}–${pct0(v.post[2])})</td><td>${Math.round(v.days[1])} days</td></tr>` })}</tbody></table>`
+```
+
+### Can we trust it?
+
+The real test of a model is data it has never seen. We refitted all three models **on shipments delivered up to 2013 only**, then predicted every shipment of 2014 and 2015 and compared with what happened.
+
+```{ojs}
+btAll = W.backtest.lead.obs.map((o, i) => ({country: W.backtest.lead.country[i], mode: W.backtest.lead.mode[i], d: new Date(W.backtest.lead.date[i]), obs: o, lo: W.backtest.lead.lo[i], mid: W.backtest.lead.mid[i], hi: W.backtest.lead.hi[i]}))
+btC = btAll.filter(d => d.country === country && MODES.includes(d.mode))
+Plot.plot({
+  height: 250, marginLeft: 50, grid: true,
+  x: {label: null},
+  y: {label: `↑ ${country}: days from order to delivery`},
+  color: {legend: true, domain: MODES, range: MODES.map(m => modeColor[m])},
+  marks: [
+    Plot.ruleX(btC, {x: "d", y1: "lo", y2: "hi", stroke: "mode", strokeOpacity: 0.35, strokeWidth: 3}),
+    Plot.dot(btC, {x: "d", y: "obs", fill: "mode", r: 3, tip: true, title: d => `${d.d.toISOString().slice(0, 10)}, ${d.mode.toLowerCase()}: took ${d.obs} days; predicted ${d.mid} (90%: ${d.lo}–${d.hi})`})
+  ]
+})
+```
+
+```{ojs}
+html`<table class="table limits"><thead><tr><th>2014–15, never seen by the model</th><th>Shipments</th><th>Inside the predicted 90% range</th></tr></thead><tbody>
+${Object.entries(W.backtest.lead_coverage).filter(([m]) => MODES.includes(m)).map(([m, [c, n]]) => html`<tr><td>Lead time, ${m.toLowerCase()} direct from factory</td><td>${int(n)}</td><td><b>${pct0(c)}</b></td></tr>`)}
+${Object.entries(W.backtest.late).map(([r, v]) => html`<tr><td>Late shipments, ${r === "Direct Drop" ? "direct from factory" : "from regional warehouse"}</td><td>${int(v.n)}</td><td>predicted ${int(v.predicted[1])} (90%: ${int(v.predicted[0])}–${int(v.predicted[2])}), happened <b>${int(v.observed)}</b></td></tr>`)}
+</tbody></table>`
+```
+
+**676 of 752** air and sea shipments (90%) took a time inside their predicted 90% range: the ranges are as wide as they need to be, and no wider. The late-shipment counts also landed inside their ranges, but those ranges are wide, and honestly so: punctuality swings from year to year (the direct route's late share fell from 9% in 2013 to 4% in 2014, while the regional warehouses' rose from 25% to 36%), and a model built on the past can say how large such swings are, not when they come.
+
+One lane failed the test, and we show it. **Direct truck orders**, mostly from factories in the region, were booked in 2014–15 as delivered a day or two after ordering, a change in how those orders were recorded that no model of past shipments could foresee: only 12 of 31 landed inside their range. That is why the questions below use air and sea for the order-to-door times. A backtest is how you find such things before a client relies on them.
+
+## Four what-if questions
+
+Each question is a decision a supply-chain manager makes every week. Every answer is recomputed from 1,000 draws of the model, so the ranges are real uncertainty, not decoration. All four follow the destination and weight in the yellow bar.
+
+### 1. When must we order?
+
+The clinics need the goods by a given day. How many days before that must the order go to the factory, and what is the chance each mode makes it?
+
+```{ojs}
+viewof need = Inputs.range([20, 365], {value: 120, step: 5, label: "Goods needed in (days from order)"})
+viewof conf = Inputs.range([50, 99], {value: 90, step: 1, label: "We want to be on time with probability (%)"})
+```
+
+```{ojs}
+//| output: false
+LD = W.lead[country]
+onTime = MODES.map(m => ({m, p: share(LD[m], x => x <= need), order: q(LD[m], conf / 100), mid: q(LD[m], 0.5), nObs: W.lead_obs[country][m].length}))
+cdfRows = MODES.flatMap(m => d3.range(0, 366, 3).map(t => ({m, t, p: share(LD[m], x => x <= t)})))
+bestQ1 = d3.greatest(onTime, d => d.p)
+```
+
+```{ojs}
+Plot.plot({
+  height: 260, marginLeft: 45, grid: true,
+  x: {label: "Days from order to delivery →", domain: [0, 365]},
+  y: {label: "↑ Chance delivered by then", tickFormat: ".0%", domain: [0, 1]},
+  color: {legend: true, domain: MODES, range: MODES.map(m => modeColor[m])},
+  marks: [
+    Plot.line(cdfRows, {x: "t", y: "p", stroke: "m", strokeWidth: 2.5}),
+    Plot.ruleX([need], {stroke: "#111", strokeWidth: 1.5}),
+    Plot.ruleY([conf / 100], {stroke: red, strokeDasharray: "4,3"}),
+    Plot.dot(onTime, {x: need, y: "p", fill: "m", r: 5, stroke: "white"}),
+    Plot.text([need], {x: d => d, frameAnchor: "top", text: () => "needed", dx: 4, dy: 4, textAnchor: "start"})
+  ]
+})
+```
+
+```{ojs}
+html`<div class="qa">${md`For **${country}**, goods needed **${need} days** after the order arrive in time with probability: ${onTime.map(d => `**${mName(d.m)} ${pct0(d.p)}**`).join(", ")}.
+
+To be on time with **${conf}%** probability, order ${onTime.map(d => `**${int(d.order)} days** ahead by ${mName(d.m)}`).join(", ")}. The typical shipment takes far less (${onTime.map(d => `${mName(d.m)} ${int(d.mid)}`).join(", ")} days): the difference is the price of reliability. ${onTime.some(d => d.nObs < 5) ? `Few recent ${onTime.filter(d => d.nObs < 5).map(d => mName(d.m)).join(" and ")} shipments went to ${country}, so the model borrows from other countries, and those ranges are wider.` : ""}`}</div>`
+```
+
+### 2. Air or sea?
+
+Sea freight is cheaper per kilogram for heavy loads, but takes longer and is less predictable. What is the saving worth, once you price the risk of missing the deadline? The deadline is the one set in question 1.
+
+```{ojs}
+viewof penalty = Inputs.range([0, 200000], {value: 30000, step: 1000, label: "Cost of missing the deadline (USD)"})
+```
+
+```{ojs}
+//| output: false
+freight = m => W.cost[country][m].map((mu, j) => weight * Math.exp(mu + W.elasticity[m][j] * Math.log(weight / 1000)))
+q2 = MODES.map(m => { const f = freight(m), pl = 1 - onTime.find(d => d.m === m).p
+  return {m, f: ci(f), pl, exp: ci(f.map(v => v + pl * penalty))} })
+best2 = d3.least(q2, d => d.exp.mid)
+air2 = q2.find(d => d.m === "Air")
+sea2 = q2.find(d => d.m === "Ocean")
+```
+
+```{ojs}
+Plot.plot({
+  height: 210, marginLeft: 70, marginRight: 30, grid: true,
+  x: {label: "USD per shipment →"},
+  y: {label: null, domain: ["Freight bill", "Freight + expected cost of lateness"], axis: null},
+  fy: {label: null, domain: MODES, axis: "left"},
+  color: {legend: true, domain: ["Freight bill", "Freight + expected cost of lateness"], range: [grey, red]},
+  marks: [
+    Plot.link(q2.flatMap(d => [{m: d.m, k: "Freight bill", ...d.f}, {m: d.m, k: "Freight + expected cost of lateness", ...d.exp}]), {x1: "lo", x2: "hi", y1: "k", y2: "k", fy: "m", stroke: "k", strokeWidth: 3}),
+    Plot.dot(q2.flatMap(d => [{m: d.m, k: "Freight bill", ...d.f}, {m: d.m, k: "Freight + expected cost of lateness", ...d.exp}]), {x: "mid", y: "k", fy: "m", fill: "k", r: 5, tip: true, title: d => `${d.m}, ${d.k.toLowerCase()}: ${usd(d.mid)} (90%: ${usd(d.lo)}–${usd(d.hi)})`}),
+    Plot.ruleX([0])
+  ]
+})
+```
+
+```{ojs}
+html`<div class="qa">${md`A **${int(weight)} kg** shipment to ${country} costs about **${usd(air2.f.mid)}** by air and **${usd(sea2.f.mid)}** by sea (90% ranges ${usd(air2.f.lo)}–${usd(air2.f.hi)} and ${usd(sea2.f.lo)}–${usd(sea2.f.hi)}), ${air2.f.mid > sea2.f.mid ? `a saving of **${usd(air2.f.mid - sea2.f.mid)}** by sea` : `so at this weight sea is **not** cheaper: sea freight has high fixed costs, and pays off only for heavier loads`}. But with ${need} days to go, sea misses the deadline with probability **${pct0(sea2.pl)}**, against ${pct0(air2.pl)} by air.
+
+Pricing a missed deadline at ${usd(penalty)}, the cheapest choice overall is **${mName(best2.m)}** (expected total ${usd(best2.exp.mid)}). ${best2.m === "Ocean" ? "There is time for the slow boat: the saving outweighs the risk." : air2.f.mid <= sea2.f.mid ? "Air is both cheaper and faster at this weight." : sea2.pl - air2.pl > 0.15 ? "The deadline is too close for sea: order earlier (question 1) and the saving comes back." : "A late delivery costs so much that paying for air is the cheaper insurance."} Try a heavier shipment: the case for sea grows with weight, because sea freight gets cheaper per kg faster.`}</div>`
+```
+
+### 3. Which route keeps its promise?
+
+Every shipment comes with a promised delivery date, and the country's plans are built on it. Regional warehouses exist to deliver faster, but are their promises as good? Set how late a delivery can be before it hurts.
+
+```{ojs}
+viewof tol = Inputs.range([0, 60], {value: 7, step: 1, label: "Late by more than (days)"})
+```
+
+```{ojs}
+//| output: false
+q3 = W.lanes.map(l => { const p = W.late[country][l.key], dd = W.late_days[l.key]
+  const pk = p.map((v, j) => tol < 1 ? v : v * (1 - Phi((Math.log(tol) - dd.m[j]) / dd.s[j])))
+  const [k, n] = W.late_obs[country][l.key]
+  return {name: laneName(l), route: l.route, ...ci(pk), k, n} }).filter(d => d.n > 0)
+// rank only lanes with real experience to this country
+ranked3 = q3.filter(d => d.n >= 10)
+best3 = d3.least(ranked3.length ? ranked3 : q3, d => d.mid)
+worst3 = d3.greatest(ranked3.length ? ranked3 : q3, d => d.mid)
+```
+
+```{ojs}
+Plot.plot({
+  height: 240, marginLeft: 260, marginRight: 40, grid: true,
+  x: {label: `Chance of arriving more than ${tol} days after the promised date →`, tickFormat: ".0%"},
+  y: {label: null, domain: q3.map(d => d.name)},
+  color: {domain: ["Direct Drop", "From RDC"], range: [navy, amber]},
+  marks: [
+    Plot.link(q3, {x1: "lo", x2: "hi", y1: "name", y2: "name", stroke: "route", strokeWidth: 3}),
+    Plot.dot(q3, {x: "mid", y: "name", fill: "route", r: 5, tip: true, title: d => `${d.name}: ${pct0(d.mid)} (90%: ${pct0(d.lo)}–${pct0(d.hi)}); in the data: ${d.k} late of ${d.n}`}),
+    Plot.ruleX([0])
+  ]
+})
+```
+
+```{ojs}
+html`<div class="qa">${md`${ranked3.length < 2 ? `Almost everything to **${country}** went **${best3.name.toLowerCase()}**: ${pct0(best3.mid)} chance of being more than ${tol} days late (90% range ${pct0(best3.lo)}–${pct0(best3.hi)}). The other lanes served ${country} too rarely to compare; pick another destination to see the routes side by side.` : `For **${country}**, among lanes with at least 10 shipments, the most reliable is **${best3.name.toLowerCase()}**: ${pct0(best3.mid)} chance of being more than ${tol} days late (90% range ${pct0(best3.lo)}–${pct0(best3.hi)}). The least reliable is **${worst3.name.toLowerCase()}**, at ${pct0(worst3.mid)}.`}
+
+${ranked3.length < 2 ? "" : q3.filter(d => d.route === "From RDC").every(d => d.mid > d3.max(q3.filter(e => e.route === "Direct Drop" && e.n > 0), e => e.mid) - 0.0001) ? "The regional warehouses deliver sooner after the order, but their promised dates are optimistic: build a buffer into those dates, or negotiate the promises." : "Here the routes are closer than the network-wide picture suggests: local conditions matter, which is why the model estimates each destination separately."} Only lanes that have served ${country} are shown; those with few shipments (hover the dots) have wide ranges: the model says so instead of guessing.`}</div>`
+```
+
+### 4. How much safety stock, and what if a disruption hits?
+
+The country warehouse reorders when stock falls to a **reorder point**. That point must cover what the clinics use while the next shipment is on its way, and the lead time is uncertain. Then add a disruption: a canal closure, a port strike, a customs backlog that hits some shipments and adds weeks.
+
+```{ojs}
+viewof mode4 = Inputs.radio(MODES, {value: "Air", label: "Replenish by"})
+viewof use = Inputs.range([100, 50000], {value: 5000, step: 100, label: "Use per month (packs)"})
+viewof cv = Inputs.range([0, 60], {value: 20, step: 5, label: "Month-to-month variation (%)"})
+viewof service = Inputs.range([80, 99.5], {value: 95, step: 0.5, label: "Target: no stock-out in (%) of cycles"})
+viewof pDis = Inputs.range([0, 60], {value: 0, step: 5, label: "Shipments hit by a disruption (%)"})
+viewof dDis = Inputs.range([0, 120], {value: 30, step: 1, label: "Delay when hit (days)"})
+```
+
+```{ojs}
+//| output: false
+// demand during lead time, simulated from the model's lead-time draws (4 demand paths each); fixed seed so the page is stable
+sim4 = (m, dis) => { const rn = d3.randomNormal.source(d3.randomLcg(42))(0, 1), ru = d3.randomUniform.source(d3.randomLcg(7))(0, 1)
+  return W.lead[country][m].flatMap(L => d3.range(4).map(() => { const T = L + (dis && ru() < pDis / 100 ? dDis : 0), mth = T / 30.4
+    return Math.max(0, use * mth + rn() * cv / 100 * use * Math.sqrt(mth)) })) }
+base4 = sim4(mode4, false)
+dis4 = sim4(mode4, true)
+other4 = MODES.find(m => m !== mode4)
+ropOther = q(sim4(other4, false), service / 100)
+rop = q(base4, service / 100)
+ropDis = q(dis4, service / 100)
+meanLT = d3.mean(W.lead[country][mode4])
+stockoutNow = share(dis4, x => x > rop)
+```
+
+```{ojs}
+Plot.plot({
+  height: 240, marginLeft: 50, grid: true,
+  x: {label: "Packs used while the shipment is on its way →", domain: [0, q(dis4, 0.995)]},
+  y: {label: "↑ Simulations"},
+  color: {legend: true, domain: ["No disruption", "With disruption"], range: [navy, red]},
+  marks: [
+    Plot.rectY(base4, Plot.binX({y: "count"}, {x: d => d, fill: navy, fillOpacity: 0.5, thresholds: 50})),
+    ...(pDis > 0 && dDis > 0 ? [Plot.rectY(dis4, Plot.binX({y: "count"}, {x: d => d, fill: red, fillOpacity: 0.3, thresholds: 50}))] : []),
+    Plot.ruleX([rop], {stroke: navy, strokeWidth: 2}),
+    Plot.ruleX(pDis > 0 && dDis > 0 ? [ropDis] : [], {stroke: red, strokeWidth: 2, strokeDasharray: "5,3"}),
+    Plot.ruleY([0])
+  ]
+})
+```
+
+```{ojs}
+html`<div class="qa">${md`Replenishing ${country} by **${mName(mode4)}** (order to door ${int(meanLT)} days on average), the warehouse should reorder when stock falls to **${int(rop)} packs**, about **${d3.format(".1f")(rop / use)} months of use** (blue line). Of that, **${int(rop - use * meanLT / 30.4)} packs** are safety stock against a slow shipment or a busy month.
+
+${pDis > 0 && dDis > 0 ? `If **${pDis}%** of shipments are hit by a **${dDis}-day** disruption and the reorder point stays the same, the chance of running out in a cycle rises from ${pct1(1 - service / 100)} to **${pct1(stockoutNow)}**. To stay at ${service}%, raise the reorder point to **${int(ropDis)} packs** (red line): **${int(ropDis - rop)} more packs**, ${d3.format(".1f")((ropDis - rop) / use)} months of use, held as insurance. ${(ropDis - rop) / use < 0.5 ? `That is little, because lead times to ${country} already vary by months: the safety stock that covers a slow shipment also covers most shocks. Make the shock longer or more frequent and watch it grow.` : "A shock this size outgrows the normal variation, and the stock to cover it is real money."}` : "Now move the disruption sliders: what happens if one shipment in five gets stuck for a month?"} Replenishing by ${mName(other4)} instead needs a reorder point of ${int(ropOther)} packs (${d3.format(".1f")(ropOther / use)} months of use)${other4 === "Ocean" ? ": cheaper freight is paid for in stock on the shelf" : ""}.`}</div>`
+```
+
+## What the supply-chain manager takes away
+
+With the default settings (Haiti, a 5-tonne shipment):
+
+1. **Order much earlier than the average suggests.** The typical air shipment takes 103 days from order to door; to be on time 9 times in 10, order **212 days** ahead. By sea: 155 typical, **245** to be safe. Planning on averages means being late about half the time.
+2. **Ship heavy, planned orders by sea.** Five tonnes to Haiti cost about USD 8,200 by sea against 27,800 by air. With six months to go, sea wins even when a missed deadline costs USD 30,000. Urgent shipments belong in the air, and for small loads the saving shrinks: at one tonne, sea costs nearly as much per kg as air for a typical destination.
+3. **Don't trust every promise equally.** Direct shipments arrived after the promised date about 5% of the time; shipments from the regional warehouses about twice as often, and in some countries (Nigeria) far more. Plan with a buffer on those dates.
+4. **Uncertainty, not the average, sets the stock.** The warehouse in Haiti needs about 9 months of use at its reorder point, more than half of it safety stock, because lead times vary by months. A month-long disruption hitting one shipment in five adds little on top of that; the better investment is a more predictable supply lane.
+5. **Trust the ranges, and the warnings.** On two years the model had never seen, 9 in 10 shipments landed inside its 90% range, and where it failed, the backtest showed it.
+
+And every number comes with **how sure** it is, because the model says so.
+
+## What Human Intelligence brings
+
+::: {.pitch}
+**Your people's knowledge, used.** Your planners know which lanes are slow, which suppliers overpromise and which ports jam in the rainy season. That goes into the model explicitly, where you can see and change it.
+
+**Every lane, even the thin ones.** Partial pooling gives an honest answer for a route you have used five times, borrowing strength from the routes you use every week, and says how sure it is.
+
+**What-if, not just what-was.** Close a canal, change the mode, move the deadline, raise the service level: see the consequence for orders, freight bills and stock before you commit.
+
+**Checked against reality.** Every model is tested on shipments it has never seen, and we show you the result.
+
+**Yours to keep.** Open, reproducible code (Python, PyMC) and an interactive page like this one, built on your own shipment and ERP data.
+:::
+
+Running a supply chain where late deliveries are expensive, and want to know how sure you can be? **[Let's talk](../about.qmd)**.
+
+## Data, method and caveats
+
+- **Data:** USAID, *Supply Chain Shipment Pricing Data* (SCMS delivery history, 2006–2015), [data.usaid.gov](https://data.usaid.gov/d/a3rc-nmf6), published under [CC BY-ND 4.0](https://creativecommons.org/licenses/by-nd/4.0/). The file is used unmodified; all cleaning happens in the code.
+- **Shipments, not order lines.** Order lines are grouped by shipment number, so a shipment with many products counts once.
+- **Lead time** runs from the purchase order to delivery, so it includes production at the factory. It is known only for shipments direct from the factory; for the regional-warehouse route the page uses lateness against the promised date.
+- **Promised dates are as recorded.** If a promised date was revised along the way, the data shows the revised date, so lateness may be understated.
+- **Freight costs** are used only where the record has a freight bill and a weight (shipments of at least 10 kg); many shipments have freight included in the product price.
+- **The world has moved on since 2015.** Freight rates and transit times are different today, and the Red Sea crisis made that plain. The method carries over; with your own recent shipments, the model would answer for your network today. The disruption sliders in question 4 are there to ask exactly that.
+- **Costs and consumption are placeholders** the reader sets.
+- **Reproducible:** the full code is in this repository (`analysis.py`). Results on this page come from `results/web.json`, regenerated on every run.
